@@ -1,0 +1,97 @@
+name: Publish
+
+# 只在推送到 v* 标签时发布；workflow_dispatch 保留手动重试入口。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # OIDC 必需：npm 用它换取一次性的发布凭据，取代长期 NPM_TOKEN。
+  id-token: write
+
+# 同一仓库的发布串行化，避免并发推标签时两次发布互相覆盖。
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          # Trusted Publishing 要求 Node >= 22.14.0。
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+          # 发布构建不走依赖缓存，避免缓存串味（npm 官方 trusted publishing 示例同款设置）。
+          package-manager-cache: false
+
+      - name: Upgrade npm for trusted publishing
+        # Node 22 自带 npm 10.x，不满足 OIDC 发布要求的 11.5.1+。
+        # npm@latest 目前是 npm 12，engines 要求 Node ^22.22.2；若跑在更旧的 22.x 上，
+        # 回退到 npm 11（同样支持 trusted publishing）。
+        run: npm install -g npm@latest || npm install -g npm@11
+
+
+      - name: Verify npm supports trusted publishing
+        # 上游若把 npm 预装版本改回 10.x，这里提前失败，别等到 publish 才报错。
+        run: |
+          REQUIRED="11.5.1"
+          ACTUAL="$(npm --version)"
+          echo "npm=$ACTUAL required>=$REQUIRED"
+          if [ "$(printf '%s\n%s\n' "$REQUIRED" "$ACTUAL" | sort -V | head -1)" != "$REQUIRED" ]; then
+            echo "::error::npm $ACTUAL 低于 trusted publishing 要求的 $REQUIRED"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        # 仓库没有 package-lock.json，走无锁安装且不生成锁文件，保持工作区干净。
+        run: npm install --no-package-lock --no-audit --no-fund
+
+      - name: Run tests
+        # 发布前必须全绿；test 脚本缺失会直接失败，不静默跳过。
+        run: npm test
+
+      - name: Build if the package defines a build step
+        run: npm run build --if-present
+
+      - name: Verify tag matches package.json version
+        # 防止打了 v0.5.0 却发布 0.4.9 这类错配。
+        # workflow_dispatch 没有 tag 上下文，跳过校验。
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          echo "tag=$TAG_VERSION package=$PKG_VERSION"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::标签版本 $TAG_VERSION 与 package.json 版本 $PKG_VERSION 不一致"
+            exit 1
+          fi
+
+      - name: Verify package contents
+        # 打包清单异常（少文件、误带 node_modules）在发布前暴露。
+        run: npm pack --dry-run
+
+      - name: Guard against republishing an existing version
+        # npm 对已存在版本会直接报 E403；这里先给出可读的失败原因。
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          VERSION="$(node -p "require('./package.json').version")"
+          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "::error::$NAME@$VERSION 已存在于 npm，请先升级 package.json 版本"
+            exit 1
+          fi
+          echo "$NAME@$VERSION 尚未发布，继续。"
+
+      - name: Publish to npm
+        # 无需 token：npm CLI 自动检测 OIDC 环境并换取短期凭据。
+        # provenance 由 trusted publishing 自动生成，不需要 --provenance。
+        run: npm publish --access public
