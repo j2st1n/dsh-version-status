@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import http from 'node:http'
 import zlib from 'node:zlib'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   parseSemver,
   compareSemver,
@@ -69,6 +72,42 @@ test('detectLocalVersion', () => {
   assert.ok(typeof res.version === 'string')
   assert.ok(typeof res.source === 'string')
   assert.ok(parseSemver(res.version), 'Local version must be valid semver')
+})
+
+test('detectLocalVersion resolves a symlinked CLI entry without spawning dsh', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-version-detect-'))
+  const originalArgv1 = process.argv[1]
+  const originalPath = process.env.PATH
+  try {
+    // Mimic a Homebrew install: .../lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+    // exposed through .../bin/dsh as a symlink (Node keeps the link in argv[1]).
+    const pkgDir = path.join(tmp, 'lib', 'node_modules', '@deepseek-ai', 'dsh')
+    fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '9.8.7' }))
+    const entry = path.join(pkgDir, 'lib', 'bin.js')
+    fs.writeFileSync(entry, '')
+    const binDir = path.join(tmp, 'bin')
+    fs.mkdirSync(binDir)
+    const link = path.join(binDir, 'dsh')
+    fs.symlinkSync(entry, link)
+
+    // Make the Tier 5 `dsh --version` fallback impossible: with an empty PATH the
+    // shell cannot find any dsh binary, so a pass can only come from Tier 1.
+    const emptyPath = path.join(tmp, 'empty-path')
+    fs.mkdirSync(emptyPath)
+    process.env.PATH = emptyPath
+
+    process.argv[1] = link
+    const res = detectLocalVersion()
+    assert.equal(res.version, '9.8.7')
+    assert.equal(res.source, 'process-argv')
+    assert.equal(res.packagePath, path.join(fs.realpathSync(pkgDir), 'package.json'))
+  } finally {
+    process.argv[1] = originalArgv1
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('VersionService with mock parameters', async () => {
@@ -413,4 +452,3 @@ test('safeFetchJson throws on non-200 HTTP responses', async () => {
     server.close()
   }
 })
-

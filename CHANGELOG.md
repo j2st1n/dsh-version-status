@@ -2,6 +2,15 @@
 
 > 本文件于 2026-11-22 依据 git 提交历史回溯建立，早期条目只能依据提交信息还原，故较简略。
 
+## [0.1.14] - 2026-12-18
+
+### Fixed
+- **符号链接安装（Homebrew）下本机版本误报为 v0.1.2-rc.1**：`detectLocalVersion()` 的 Tier 1 原先直接从 `process.argv[1]` 所在目录逐级向上查找 `@deepseek-ai/dsh/package.json`。Homebrew 的 `/opt/homebrew/bin/dsh` 是指向 `../lib/node_modules/@deepseek-ai/dsh/lib/bin.js` 的符号链接，Node 的 `argv[1]` 会保留链接路径，从 `/opt/homebrew/bin` 向上遍历到不了包目录；Tier 4 的标准 Unix 路径又只有 `/usr/local` 与 `/usr/lib`，当时唯一可能命中的 Tier 5 `dsh --version` 还因 Homebrew 升级 Node 的 dyld 错误失败，最终落入 Tier 6 写死的 `0.1.2-rc.1`（`source: 'fallback-default'`）。现在 Tier 1 先用 `fs.realpathSync(process.argv[1])` 解析入口真实路径再向上查找，命中后仍返回 `source: 'process-argv'` 与真实 `packagePath`；解析抛错或未命中时保留原 `argv[1]` 路径的回退遍历。
+- **Tier 4 补充 Homebrew / Linuxbrew 全局安装路径**：新增 `/opt/homebrew/lib/node_modules/@deepseek-ai/dsh` 与 `/home/linuxbrew/.linuxbrew/lib/node_modules/@deepseek-ai/dsh`。Tier 2/3（Windows global npm / pnpm）、Tier 5 `dsh --version`（`cli-exec`）与 Tier 6 `fallback-default` 的语义未变，HTTP 响应契约不变。
+
+### Added
+- 符号链接入口回归测试：在临时目录模拟 `bin/dsh → …/lib/node_modules/@deepseek-ai/dsh/lib/bin.js` 的 Homebrew 布局，并将 `PATH` 指向空目录使 `dsh --version` 不可用，断言 `detectLocalVersion()` 仍从 `realpath` 命中的 `package.json` 返回临时包版本 `9.8.7`、`source: 'process-argv'` 与真实 `packagePath`。该用例在旧 HEAD `77c84c3`（0.1.13）上失败，在新代码上通过；`npm test` 与 `npm run build` 全绿。
+
 ## [0.1.13] - 2026-12-18
 
 ### Fixed

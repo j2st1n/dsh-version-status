@@ -164,20 +164,30 @@ function readPackageJsonVersion(dir) {
  * @returns {{ version: string, source: string, packagePath?: string }}
  */
 export function detectLocalVersion() {
-  // Tier 1: Traverse upwards from process.argv[1] (typically .../dsh/lib/bin.js)
+  // Tier 1: Traverse upwards from process.argv[1] (typically .../dsh/lib/bin.js).
+  // Global installs expose a symlink (Homebrew: /opt/homebrew/bin/dsh → …/dsh/lib/bin.js).
+  // Node keeps the symlink path in argv[1], so walking up from it never reaches the
+  // package directory; resolve the real path first and then walk up from it.
   if (process.argv[1]) {
+    const entries = [process.argv[1]]
     try {
-      let cur = path.resolve(path.dirname(process.argv[1]))
-      for (let i = 0; i < 6; i++) {
-        const res = readPackageJsonVersion(cur)
-        if (res) {
-          return { version: res.version, source: 'process-argv', packagePath: res.path }
-        }
-        const parent = path.dirname(cur)
-        if (parent === cur) break
-        cur = parent
-      }
+      const realEntry = fs.realpathSync(process.argv[1])
+      if (realEntry !== entries[0]) entries.unshift(realEntry)
     } catch {}
+    for (const entry of entries) {
+      try {
+        let cur = path.resolve(path.dirname(entry))
+        for (let i = 0; i < 6; i++) {
+          const res = readPackageJsonVersion(cur)
+          if (res) {
+            return { version: res.version, source: 'process-argv', packagePath: res.path }
+          }
+          const parent = path.dirname(cur)
+          if (parent === cur) break
+          cur = parent
+        }
+      } catch {}
+    }
   }
 
   // Tier 2: Check Windows global npm directory
@@ -198,10 +208,12 @@ export function detectLocalVersion() {
     }
   }
 
-  // Tier 4: Check standard Unix / macOS paths
+  // Tier 4: Check standard Unix / macOS paths (incl. Homebrew prefixes)
   const unixPaths = [
     '/usr/local/lib/node_modules/@deepseek-ai/dsh',
-    '/usr/lib/node_modules/@deepseek-ai/dsh'
+    '/usr/lib/node_modules/@deepseek-ai/dsh',
+    '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh',
+    '/home/linuxbrew/.linuxbrew/lib/node_modules/@deepseek-ai/dsh'
   ]
   for (const up of unixPaths) {
     const res = readPackageJsonVersion(up)
