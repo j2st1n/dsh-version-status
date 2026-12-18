@@ -473,6 +473,24 @@ export class VersionService {
   }
 
   /**
+   * Detect the local DSH version for the current request and merge it over a
+   * remote snapshot. The 15-minute TTL only covers registry/GitHub release
+   * data; the local version and its source are never frozen by that cache.
+   * @private
+   */
+  _withFreshLocal(raw) {
+    const local = detectLocalVersion()
+    return {
+      ...raw,
+      currentVersion: local.version,
+      sources: {
+        ...(raw.sources || {}),
+        local: local.source
+      }
+    }
+  }
+
+  /**
    * Builds update status, utilizing cache unless force is specified.
    * @param {object} [opts]
    * @param {boolean} [opts.force]
@@ -554,7 +572,7 @@ export class VersionService {
     // Return unexpired cache if available and not forced
     if (!force && this.cachedRaw && (now - this.cachedRaw.checkedAt < this.cacheTtlMs)) {
       return this._formatResponse({
-        ...this.cachedRaw,
+        ...this._withFreshLocal(this.cachedRaw),
         channel
       })
     }
@@ -562,11 +580,11 @@ export class VersionService {
     // Reuse in-flight fetch if multiple requests arrive simultaneously
     if (this.inFlightPromise) {
       const raw = await this.inFlightPromise
-      return this._formatResponse({ ...raw, channel })
+      // Each caller still gets its own fresh local detection and comparison.
+      return this._formatResponse({ ...this._withFreshLocal(raw), channel })
     }
 
     this.inFlightPromise = (async () => {
-      const local = detectLocalVersion()
       let distTags = {}
       let registryUrl = null
       let githubData = null
@@ -604,14 +622,12 @@ export class VersionService {
       }
 
       const rawResult = {
-        currentVersion: local.version,
         distTags,
         githubData,
         hasError,
         errorMessage,
         checkedAt: Date.now(),
         sources: {
-          local: local.source,
           registry: registryUrl || 'none',
           github: githubData?.githubUrl || GITHUB_RELEASES_ENDPOINTS[0]
         }
@@ -626,7 +642,7 @@ export class VersionService {
     })
 
     const raw = await this.inFlightPromise
-    return this._formatResponse({ ...raw, channel })
+    return this._formatResponse({ ...this._withFreshLocal(raw), channel })
   }
 
   /**

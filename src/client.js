@@ -253,8 +253,15 @@ window.__ModuleLoader__.load({
       return 0
     }
 
-    // ---------- API Call ----------
-    async function fetchUpdateStatus(force = false) {
+    // ---------- API Call & Auto Refresh ----------
+    // 页面可见时每 5 分钟自动检查一次。服务端 15 分钟 TTL 只缓存远程发布数据，
+    // 每次请求都会重新探测本机版本，因此自动刷新可以发现本机版本的变化。
+    const AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000
+
+    let inFlightRequest = null
+    let queuedForceRefresh = false
+
+    async function performFetchUpdateStatus(force) {
       store.set({ loading: true })
       try {
         const channel = store.state.selectedChannel || 'latest'
@@ -301,6 +308,89 @@ window.__ModuleLoader__.load({
             errorMessage: err.message || '网络检查异常'
           }
         })
+      }
+    }
+
+    /**
+     * Single-flight coordinator for status requests.
+     * Automatic refresh never passes force. A manual force request that arrives
+     * while another request is in flight is queued once and runs right after it
+     * settles, so requests never overlap and the manual refresh is not silently
+     * downgraded to a normal one. Redundant triggers reuse the in-flight promise.
+     */
+    function fetchUpdateStatus(force = false) {
+      if (inFlightRequest) {
+        if (force === true) queuedForceRefresh = true
+        return inFlightRequest
+      }
+
+      inFlightRequest = (async () => {
+        let runForce = force === true
+        do {
+          queuedForceRefresh = false
+          await performFetchUpdateStatus(runForce)
+          runForce = queuedForceRefresh
+        } while (runForce)
+      })().finally(() => {
+        inFlightRequest = null
+      })
+      return inFlightRequest
+    }
+
+    function isDocumentHidden() {
+      return typeof document !== 'undefined' && document.hidden === true
+    }
+
+    /**
+     * 自动刷新：页面可见时定时检查；切回可见或窗口重新聚焦时立即检查；
+     * 页面隐藏时清掉定时器不空转。返回 disposer 供插件卸载时清理定时器与监听器。
+     */
+    function startAutoRefresh() {
+      let timerId = null
+
+      function stopTimer() {
+        if (timerId !== null) {
+          clearInterval(timerId)
+          timerId = null
+        }
+      }
+
+      function startTimer() {
+        stopTimer()
+        if (isDocumentHidden()) return
+        timerId = setInterval(() => {
+          if (isDocumentHidden()) return
+          fetchUpdateStatus(false)
+        }, AUTO_REFRESH_INTERVAL_MS)
+      }
+
+      function refreshIfVisible() {
+        if (isDocumentHidden()) return
+        fetchUpdateStatus(false)
+      }
+
+      function handleVisibilityChange() {
+        if (isDocumentHidden()) {
+          stopTimer()
+          return
+        }
+        startTimer()
+        refreshIfVisible()
+      }
+
+      function handleWindowFocus() {
+        refreshIfVisible()
+      }
+
+      document.addEventListener('visibilitychange', handleVisibilityChange)
+      window.addEventListener('focus', handleWindowFocus)
+      refreshIfVisible()
+      startTimer()
+
+      return () => {
+        stopTimer()
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+        window.removeEventListener('focus', handleWindowFocus)
       }
     }
 
@@ -1453,7 +1543,11 @@ window.__ModuleLoader__.load({
         return () => el.remove()
       })
 
-      // 2. Register Sidebar Footer Action Capsule
+      // 2. Auto-refresh: interval while visible, refresh on visible/focus, paused while hidden.
+      //    The returned disposer clears the timer and removes both listeners on plugin unload.
+      ctx.effect(() => startAutoRefresh())
+
+      // 3. Register Sidebar Footer Action Capsule
       ctx.effect(() =>
         ctx.slots.inject('sidebar.footer.action', () =>
           ctx.slots.register(
@@ -1463,7 +1557,7 @@ window.__ModuleLoader__.load({
         )
       )
 
-      // 3. Register Shell Overlay Floating Panel
+      // 4. Register Shell Overlay Floating Panel
       ctx.effect(() =>
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register(
